@@ -134,6 +134,50 @@ class SolverTest(unittest.TestCase):
         self.assertEqual(plan.total_cost_sat, 40 + 3)
         self.assertEqual(plan.shards[0].sender_cost_sat, 43)
 
+    # ---------- 关停通道（blocked_edges）不参与拆付 ----------
+
+    def test_blocked_edge_excludes_route(self):
+        # 两条路由：r0 经过被关停的 S->B/B->D（ch_sb 方向），r1(S-A-D) 照常可用
+        available = {
+            ("S", "B"): 100, ("B", "D"): 100,
+            ("S", "A"): 100, ("A", "D"): 100,
+        }
+        fee = {k: 0 for k in available}
+        plan = solver.solve(
+            [["S", "B", "D"], ["S", "A", "D"]],
+            10, available, fee,
+            blocked_edges=[("S", "B"), ("B", "D")],
+        )
+        self.assertEqual(len(plan.shards), 1)
+        self.assertEqual(plan.shards[0].route, ("S", "A", "D"))
+        self.assertEqual(plan.shards[0].deliver_sat, 10)
+
+    def test_blocked_edge_still_counts_existing_locks(self):
+        # 关停边在 available 里即使有余额也不能用：只剩另一条路由
+        available = {("S", "B"): 100, ("B", "D"): 100, ("S", "A"): 5, ("A", "D"): 5}
+        fee = {k: 0 for k in available}
+        with self.assertRaises(solver.NoSolutionError):
+            solver.solve(
+                [["S", "B", "D"], ["S", "A", "D"]],
+                6, available, fee, blocked_edges=[("S", "B"), ("B", "D")],
+            )
+
+    def test_blocked_both_directions_of_channel(self):
+        # 双向都关停 => 所有候选路由都不可用 => 无解
+        available = {("S", "B"): 100, ("B", "D"): 100}
+        fee = {k: 0 for k in available}
+        with self.assertRaises(solver.NoSolutionError):
+            solver.solve(
+                [["S", "B", "D"]], 1, available, fee,
+                blocked_edges=[("S", "B"), ("B", "D")],
+            )
+
+    def test_no_blocked_edges_default_keeps_old_behavior(self):
+        available = {("S", "D"): 5}
+        fee = {("S", "D"): 0}
+        plan = solver.solve([["S", "D"]], 5, available, fee)
+        self.assertEqual(plan.shards[0].deliver_sat, 5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -6,7 +6,7 @@ import sqlite3
 import uuid
 from typing import Dict, List, Tuple
 
-from . import solver
+from . import closures, solver
 from .db import transaction
 from .models import PaymentIn, ReportIn
 
@@ -29,18 +29,21 @@ class Conflict(PaymentError):
 
 def _load_channel_state(conn: sqlite3.Connection):
     rows = conn.execute(
-        "SELECT channel_id, src_node, dst_node, balance_sat, forward_fee_sat FROM channels"
+        "SELECT channel_id, src_node, dst_node, balance_sat, forward_fee_sat, edge_status "
+        "FROM channels"
     ).fetchall()
     if not rows:
         raise Conflict("数据库中没有任何通道，请先执行 seed 初始化")
     fee: Dict[Direction, int] = {}
     balance: Dict[Direction, int] = {}
     meta = {}
+    statuses: Dict[Direction, str] = {}
     for r in rows:
         d = (r["src_node"], r["dst_node"])
         fee[d] = r["forward_fee_sat"]
         balance[d] = r["balance_sat"]
         meta[d] = r["channel_id"]
+        statuses[d] = r["edge_status"]
     # 逐方向在途锁款（仅 pending 的跳计入）
     locks: Dict[Direction, int] = {}
     for r in conn.execute(
@@ -48,11 +51,11 @@ def _load_channel_state(conn: sqlite3.Connection):
     ):
         locks[(r["src_node"], r["dst_node"])] = r["s"]
     available = {d: balance[d] - locks.get(d, 0) for d in balance}
-    return fee, balance, available, meta
+    return fee, balance, available, meta, statuses
 
 
 def list_channels(conn: sqlite3.Connection) -> List[dict]:
-    fee, balance, available, meta = _load_channel_state(conn)
+    fee, balance, available, meta, statuses = _load_channel_state(conn)
     out = []
     for (u, v), bal in balance.items():
         out.append(
@@ -65,6 +68,7 @@ def list_channels(conn: sqlite3.Connection) -> List[dict]:
                 "locked_sat": bal - available[(u, v)],
                 "available_sat": available[(u, v)],
                 "forward_fee_sat": fee[(u, v)],
+                "edge_status": statuses[(u, v)],
             }
         )
     out.sort(key=lambda x: x["direction"])
@@ -87,10 +91,12 @@ def create_payment(conn: sqlite3.Connection, payment: PaymentIn) -> dict:
     routes = _validate(payment)
 
     with transaction(conn):
-        fee, balance, available, _meta = _load_channel_state(conn)
+        fee, balance, available, _meta, _statuses = _load_channel_state(conn)
+        # 已受理关停/已关闭通道的双向边不接新锁款，其余候选路由照常参与拆付
+        blocked = closures.blocked_directions(conn)
         # 锁款时的可用余额求解；无解直接抛错，本事务不写任何数据
         try:
-            plan = solver.solve(routes, payment.amount_sat, available, fee)
+            plan = solver.solve(routes, payment.amount_sat, available, fee, blocked)
         except solver.RouteError as e:
             raise PaymentError(str(e))
         except solver.NoSolutionError as e:
@@ -148,6 +154,8 @@ def report_shard(conn: sqlite3.Connection, report: ReportIn) -> dict:
                          (payment_id,))
             conn.execute("UPDATE shards SET status='failed' WHERE shard_id=?", (report.shard_id,))
             conn.execute("UPDATE payments SET status='failed' WHERE payment_id=?", (payment_id,))
+            # 在途付款办结：若有关停单在等该通道，推动其生成关闭交易
+            closures.on_payment_finished(conn)
         else:  # ready
             conn.execute("UPDATE shards SET status='ready' WHERE shard_id=? AND status='pending'",
                          (report.shard_id,))
@@ -158,6 +166,7 @@ def report_shard(conn: sqlite3.Connection, report: ReportIn) -> dict:
                 # 全部就绪：各跳锁款从付款方向划入反向
                 _settle(conn, payment_id)
                 conn.execute("UPDATE payments SET status='settled' WHERE payment_id=?", (payment_id,))
+                closures.on_payment_finished(conn)
 
         result = get_payment(conn, payment_id)
     return {
@@ -250,6 +259,8 @@ def reset(conn: sqlite3.Connection) -> None:
     """清空业务数据并重新写入合成通道（仅演示/自测用）。"""
     from seed.init_db import seed_channels
 
+    # 演练重置：先清关闭单（含外键无关，hops/shards/payments 随后清空）
+    closures.reset_closures(conn)
     conn.execute("DELETE FROM hops")
     conn.execute("DELETE FROM shards")
     conn.execute("DELETE FROM payments")

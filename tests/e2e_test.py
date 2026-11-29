@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,14 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-BASE = "http://127.0.0.1:8765"
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+BASE = f"http://127.0.0.1:{_free_port()}"
 PASS = 0
 FAIL = 0
 
@@ -77,7 +85,8 @@ def main() -> int:
     env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
 
     proc = subprocess.Popen(
-        [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8765"],
+        [sys.executable, "-m", "uvicorn", "app.main:app",
+         "--host", "127.0.0.1", "--port", BASE.rsplit(":", 1)[1]],
         cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     try:
@@ -313,18 +322,24 @@ def main() -> int:
               == sum(h["lock_sat"] for p in ok for s in p["shards"] for h in s["hops"]))
 
     finally:
+        # 沙箱可能禁止向子进程发信号：尽力终止，失败也不阻塞（动态端口+临时库无副作用）
         try:
             proc.terminate()
-            proc.wait(timeout=10)
+            proc.wait(timeout=5)
         except (PermissionError, subprocess.TimeoutExpired, ProcessLookupError):
             try:
                 proc.kill()
-                proc.wait(timeout=5)
-            except (PermissionError, ProcessLookupError):
+                proc.wait(timeout=3)
+            except (PermissionError, subprocess.TimeoutExpired, ProcessLookupError):
                 pass
-        if proc.stdout:
-            out = proc.stdout.read()
-            if FAIL:
+        if FAIL:
+            try:
+                import select
+                ready, _, _ = select.select([proc.stdout], [], [], 0.1)
+                out = ready[0].read() if ready else ""
+            except (OSError, ValueError):
+                out = ""
+            if out:
                 print("\n--- server log (tail) ---\n", "\n".join(out.splitlines()[-30:]))
 
     print(f"\n结果: {PASS} passed, {FAIL} failed")

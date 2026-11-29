@@ -106,6 +106,52 @@ class ChannelEdgeOut(BaseModel):
     locked_sat: int
     available_sat: int
     forward_fee_sat: int
+    edge_status: str = Field(..., description="active=正常；closing=已受理关停停接新锁款；closed=已关闭")
+
+
+class ClosureApplyIn(BaseModel):
+    channel_id: str = Field(..., min_length=1)
+
+    @field_validator("channel_id")
+    @classmethod
+    def _strip(cls, v: str) -> str:
+        return v.strip()
+
+
+class ClosureEndpointOut(BaseModel):
+    node: str
+    direction: str = Field(..., description="该节点资金所在的有向边，例如 S->A 表示 S 在 ch_sa 里的资金")
+    return_sat: int | None = Field(..., description="固定返还额；关闭交易生成前为 null")
+    available_sat: int = Field(..., description="当前可用返还额；满 2 确认前/重组撤回后为 0")
+
+
+class ClosureOut(BaseModel):
+    closure_id: str
+    channel_id: str
+    status: str = Field(..., description="requested=等待在途办结；closing=关闭交易已生成待确认；confirmed=满2确认可用")
+    in_flight_count: int
+    close_txid: str | None
+    finalized_at: str | None
+    tip_height: int | None
+    inclusion_height: int | None
+    confirmations: int
+    reported_count: int
+    endpoints: List[ClosureEndpointOut]
+    created_at: str
+    updated_at: str
+
+
+class ChainReportIn(BaseModel):
+    close_txid: str = Field(..., min_length=1)
+    tip_height: int = Field(..., ge=0, description="合成链头高度（非负整数）")
+    inclusion_height: int | None = Field(
+        None, ge=0, description="主链入块高度；未入块留空（null）"
+    )
+
+    @field_validator("close_txid")
+    @classmethod
+    def _strip_txid(cls, v: str) -> str:
+        return v.strip()
 
 
 class ErrorOut(BaseModel):

@@ -71,6 +71,7 @@ def _build_route_spec(
     route: Sequence[str],
     available: Dict[Direction, int],
     fee: Dict[Direction, int],
+    blocked: frozenset[Direction] = frozenset(),
 ) -> _RouteSpec:
     edges: List[Direction] = []
     for u, v in zip(route, route[1:]):
@@ -85,7 +86,11 @@ def _build_route_spec(
         running += fee[edges[i]]
     route_fee = suffix[0]
 
-    max_deliver = min(available[e] - suffix[i] for i, e in enumerate(edges))
+    if any(e in blocked for e in edges):
+        # 路由经过已受理关停/已关闭通道：该路由整体不参与拆付
+        max_deliver = -1
+    else:
+        max_deliver = min(available[e] - suffix[i] for i, e in enumerate(edges))
     return _RouteSpec(tuple(edges), tuple(suffix), route_fee, max_deliver)
 
 
@@ -98,18 +103,22 @@ def solve(
     amount_sat: int,
     available: Dict[Direction, int],
     fee: Dict[Direction, int],
+    blocked_edges: Sequence[Direction] | None = None,
 ) -> PaymentPlan:
     """在给定逐方向可用余额下找总费用最低的拆法。
 
     无解抛 NoSolutionError；调用方负责不改动任何余额/锁款。
     同费用时确定性地优先：使用路由数更少 → 分片金额字典序更小。
+    blocked_edges 中的方向（关停中/已关闭通道）不承载任何新锁款，
+    经过这些方向的路由整体退出候选，其余候选路由照常参与拆付。
     """
     if amount_sat <= 0:
         raise RouteError("amount_sat 必须为正整数")
 
+    blocked = frozenset(blocked_edges or ())
     specs: List[_RouteSpec] = []
     for r in routes:
-        specs.append(_build_route_spec(r, available, fee))
+        specs.append(_build_route_spec(r, available, fee, blocked))
 
     n = len(specs)
     best: Tuple[Tuple[ShardPlan, ...], int, int, Tuple[int, ...]] | None = None
@@ -167,7 +176,8 @@ def solve(
         spec = specs[idx]
         # 选完当前路由后，后续路由最多还能送达多少，用于剪枝
         forward_cap = sum(max(specs[j].max_deliver, 0) for j in range(idx + 1, n))
-        upper = min(spec.max_deliver, remaining)
+        # 被关停通道的路由 max_deliver=-1：只能选 0（不使用），不能进入正数枚举
+        upper = min(max(spec.max_deliver, 0), remaining)
         # x 从小到大：字典序优先天然成立
         for x in range(0, upper + 1):
             if remaining - x > forward_cap:
