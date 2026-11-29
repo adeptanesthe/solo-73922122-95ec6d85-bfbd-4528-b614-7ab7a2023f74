@@ -1,0 +1,10 @@
+{
+  "sender": "S",
+  "receiver": "D",
+  "amount_sat": 12,
+  "routes": [
+    {"nodes": ["S", "A", "B", "D"]},
+    {"nodes": ["S", "B", "D"]},
+    {"nodes": ["S", "A", "D"]}
+  ]
+}
